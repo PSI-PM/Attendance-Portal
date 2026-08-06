@@ -446,7 +446,7 @@ const msalApp = new msal.PublicClientApplication({
     authority: `https://login.microsoftonline.com/${CONFIG.tenantId}`,
     redirectUri: window.location.origin + window.location.pathname,
   },
-  cache: { cacheLocation: 'sessionStorage' },
+  cache: { cacheLocation: 'localStorage' },
 });
 
 // ── STATE ───────────────────────────────────────
