@@ -188,6 +188,10 @@ input,textarea,select{font-family:inherit;}
 .cb-custom.checked-leftearly::after{content:"LE";position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);color:var(--blue);font-size:10px;font-weight:700;}
 .cb-custom.checked-excused{background:rgba(150,80,255,0.15);border-color:#a060ff;box-shadow:0 0 8px rgba(150,80,255,0.2);}
 .cb-custom.checked-excused::after{content:"E";position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);color:#a060ff;font-size:12px;font-weight:700;}
+.cb-custom.checked-halfday{background:rgba(0,200,168,0.14);border-color:var(--green-dark);box-shadow:0 0 8px rgba(0,200,168,0.2);}
+.cb-custom.checked-halfday::after{content:"½";position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);color:var(--green);font-size:14px;font-weight:700;}
+.hours-input{width:64px;padding:6px 8px;border-radius:6px;border:1.5px solid var(--gray-200);background:rgba(0,40,120,0.15);color:var(--gray-900);font-size:13px;text-align:center;color-scheme:dark;outline:none;transition:border-color .15s;}
+.hours-input:focus{border-color:rgba(0,160,255,0.5);}
 
 .notes-section{margin-top:20px;}
 .notes-label{font-size:11px;font-weight:600;color:var(--gray-500);letter-spacing:0.08em;text-transform:uppercase;margin-bottom:8px;}
@@ -372,9 +376,11 @@ input,textarea,select{font-family:inherit;}
               <th class="col-name"># &nbsp;Student</th>
               <th>Present</th>
               <th>Absent</th>
+              <th>Half Day</th>
               <th>Late</th>
               <th>Left Early</th>
               <th>Excused</th>
+              <th>Hours</th>
             </tr>
           </thead>
           <tbody id="student-rows"></tbody>
@@ -395,6 +401,10 @@ input,textarea,select{font-family:inherit;}
       <div class="page-eyebrow">Attendance Portal</div>
       <h1 class="page-title" id="hist-title">Attendance History</h1>
       <p class="page-sub" id="hist-sub"></p>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:18px;">
+        <button class="btn-ghost" id="hist-add-day-btn" onclick="addDayFromHistory()" style="display:none;">＋ Add / edit a day</button>
+        <button class="btn-ghost" id="hist-generate-btn" onclick="confirmManualGenerate()" style="display:none;">📄 Generate documents</button>
+      </div>
       <div class="hist-toggle">
         <button id="tab-course" class="active" onclick="setHistoryView('course')">Full course</button>
         <button id="tab-days" onclick="setHistoryView('days')">By day</button>
@@ -481,6 +491,16 @@ function todayISO(){
   return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 }
 
+// Full scheduled hours for one class DAY, from the course-name prefix.
+// E-prefix = evening (3h/day); D-prefix (or anything else) = day (8h/day).
+function perDayHours(courseName){
+  return String(courseName || '').trim().toUpperCase().startsWith('E') ? 3 : 8;
+}
+// Half-day value = half the per-day (E: 1.5, D: 4).
+function halfDayHours(courseName){
+  return perDayHours(courseName) / 2;
+}
+
 // ── ATTENDANCE RECORD HELPERS ────────────────────
 // Recover the intended class date. We write ClassDate as 'YYYY-MM-DD'; Graph may
 // echo it back as 'YYYY-MM-DDT00:00:00Z', so take the date part directly rather
@@ -498,18 +518,56 @@ function matchStudentRecord(rec, student){
   if((f.Title || '') === (student.fields.Title || '')) return true;
   return false;
 }
-// Split the stored Notes string back into status flags + freeform note
+// Split the stored Notes string back into status flags + hours + freeform note
 function parseNotes(raw){
   const tokens = String(raw || '').split(' | ').map(t => t.trim()).filter(Boolean);
-  const flags = { late:false, leftEarly:false, excused:false };
+  const flags = { late:false, leftEarly:false, excused:false, halfDay:false };
+  let hours = null;
   const free = [];
   tokens.forEach(t => {
     if(t === 'Late') flags.late = true;
     else if(t === 'Left Early') flags.leftEarly = true;
     else if(t === 'Excused') flags.excused = true;
+    else if(t === 'Half Day') flags.halfDay = true;
+    else if(/^Hours:/i.test(t)){
+      const n = parseFloat(t.split(':')[1]);
+      if(!isNaN(n)) hours = n;
+    }
     else free.push(t);
   });
-  return { flags, note: free.join(' | ') };
+  return { flags, hours, note: free.join(' | ') };
+}
+
+// Actual hours EARNED for one saved attendance record.
+//   Absent            → 0
+//   Present, no flags → full per-day (3 or 8)
+//   Partial (Half/Late/LE) with an Hours:N token → that number
+//   Partial but no Hours token (legacy) → fall back to full per-day
+function recordHours(f, courseName){
+  const statusVal = typeof f.Status === 'object' ? (f.Status && f.Status.Value) : (f.Status || 'Present');
+  if(statusVal !== 'Present') return 0;
+  const { flags, hours } = parseNotes(f.Notes);
+  const partial = flags.halfDay || flags.late || flags.leftEarly;
+  if(partial){
+    return (hours != null) ? hours : perDayHours(courseName);
+  }
+  return perDayHours(courseName);
+}
+
+// Sum each non-withdrawn student's actual hours across all their saved days.
+// Returns { studentName: totalHours }.
+function computeStudentHours(courseName){
+  const totals = {};
+  state.attendanceRecords.forEach(r => {
+    const f = r.fields;
+    if(isWithdrawnRecord(f)) return;
+    const name = f.Title || '';
+    if(!name) return;
+    totals[name] = (totals[name] || 0) + recordHours(f, courseName);
+  });
+  // Round to 2dp to avoid float dust like 35.999999
+  Object.keys(totals).forEach(k => { totals[k] = Math.round(totals[k] * 100) / 100; });
+  return totals;
 }
 
 // Load all attendance rows for a course into state (powers marking prefill + history)
@@ -675,26 +733,29 @@ function applyRecordsForDate(dateISO){
     if(rec){
       const f = rec.fields;
       const statusVal = typeof f.Status === 'object' ? (f.Status && f.Status.Value) : (f.Status || 'Present');
-      const { flags, note } = parseNotes(f.Notes);
+      const { flags, hours, note } = parseNotes(f.Notes);
       state.attendance[s.id] = {
         present: statusVal === 'Present',
         absent:  statusVal !== 'Present',
         late: flags.late, leftEarly: flags.leftEarly, excused: flags.excused,
+        halfDay: flags.halfDay,
+        hours: (hours != null ? hours : null),
       };
       if(note) dayNote = note;
     } else {
-      state.attendance[s.id] = { present:true, absent:false, late:false, leftEarly:false, excused:false };
+      state.attendance[s.id] = { present:true, absent:false, late:false, leftEarly:false, excused:false, halfDay:false, hours:null };
     }
   });
   const notesEl = document.getElementById('att-notes');
   if(notesEl) notesEl.value = dayNote;
   refreshAllCheckboxes();
+  state.students.forEach(s => syncHoursField(s.id));
 }
 
 function refreshRow(studentId){
   const a = state.attendance[studentId];
   if(!a) return;
-  [['present','present'],['absent','absent'],['late','late'],['leftEarly','leftearly'],['excused','excused']]
+  [['present','present'],['absent','absent'],['halfDay','halfday'],['late','late'],['leftEarly','leftearly'],['excused','excused']]
     .forEach(([fld,css]) => {
       const el = document.getElementById(`cb-${studentId}-${css}`);
       if(el) el.className = 'cb-custom' + (a[fld] ? ` checked-${css}` : '');
@@ -735,6 +796,7 @@ function statusBadges(statusVal, flags){
   let html = statusVal === 'Present'
     ? '<span class="badge badge-present">Present</span>'
     : '<span class="badge badge-absent">Absent</span>';
+  if(flags.halfDay)   html += '<span class="badge badge-present" style="opacity:.85;">Half Day</span>';
   if(flags.late)      html += '<span class="badge badge-late">Late</span>';
   if(flags.leftEarly) html += '<span class="badge badge-le">Left Early</span>';
   if(flags.excused)   html += '<span class="badge badge-excused">Excused</span>';
@@ -759,6 +821,12 @@ function renderHistory(){
   document.getElementById('hist-sub').textContent =
     `${courseType}${partner ? ' — ' + partner : ''} · Past sessions`;
 
+  // The "add a day" and "generate documents" actions are always available from
+  // history — this is how you backfill a missed final day on a completed course
+  // and (re)fire the documents afterward.
+  document.getElementById('hist-add-day-btn').style.display = '';
+  document.getElementById('hist-generate-btn').style.display = '';
+
   renderHistoryMatrix();
   renderHistoryDays();
   setHistoryView(historyView);
@@ -767,6 +835,7 @@ function renderHistory(){
 // Full-course grid: students (rows) × class dates (columns)
 function renderHistoryMatrix(){
   const container = document.getElementById('history-matrix');
+  const courseName = state.selectedCourse.fields.Title;
 
   const visible = state.attendanceRecords.filter(r => !isWithdrawnRecord(r.fields));
 
@@ -788,8 +857,9 @@ function renderHistoryMatrix(){
   visible.forEach(r => { if(r.fields.Title) names.add(r.fields.Title); });
   const students = [...names].sort((a,b) => a.localeCompare(b));
 
-  // cell[name][date] = { present, flags }
+  // cell[name][date] = { present, flags, hours }
   const cell = {};
+  const hourTotals = {};
   visible.forEach(r => {
     const rf = r.fields;
     const name = rf.Title || '';
@@ -798,10 +868,11 @@ function renderHistoryMatrix(){
     const statusVal = typeof rf.Status === 'object' ? (rf.Status && rf.Status.Value) : (rf.Status || 'Present');
     const { flags } = parseNotes(rf.Notes);
     (cell[name] = cell[name] || {})[d] = { present: statusVal === 'Present', flags };
+    hourTotals[name] = (hourTotals[name] || 0) + recordHours(rf, courseName);
   });
 
   const colDate = d => new Date(d + 'T12:00:00').toLocaleDateString('en-US', { month:'numeric', day:'numeric' });
-  const head = `<tr><th class="mx-name">Student</th>${dates.map(d => `<th>${colDate(d)}</th>`).join('')}<th>Present</th></tr>`;
+  const head = `<tr><th class="mx-name">Student</th>${dates.map(d => `<th>${colDate(d)}</th>`).join('')}<th>Present</th><th>Hours</th></tr>`;
 
   const body = students.map(name => {
     let present = 0, total = 0;
@@ -811,13 +882,15 @@ function renderHistoryMatrix(){
       total++;
       if(c.present) present++;
       const fl = [];
+      if(c.flags.halfDay)   fl.push('<span class="fl-le">½</span>');
       if(c.flags.late)      fl.push('<span class="fl-late">L</span>');
       if(c.flags.leftEarly) fl.push('<span class="fl-le">LE</span>');
       if(c.flags.excused)   fl.push('<span class="fl-exc">E</span>');
       const flHtml = fl.length ? `<span class="mx-flags">${fl.join(' ')}</span>` : '';
       return `<td><span class="mx ${c.present ? 'mx-p' : 'mx-a'}">${c.present ? 'P' : 'A'}</span>${flHtml}</td>`;
     }).join('');
-    return `<tr><td class="mx-name">${name}</td>${cells}<td class="mx-total">${present}/${total}</td></tr>`;
+    const hrs = Math.round((hourTotals[name] || 0) * 100) / 100;
+    return `<tr><td class="mx-name">${name}</td>${cells}<td class="mx-total">${present}/${total}</td><td class="mx-total">${hrs}</td></tr>`;
   }).join('');
 
   container.innerHTML =
@@ -825,11 +898,12 @@ function renderHistoryMatrix(){
      <div class="mx-legend">
        <span><span class="mx mx-p" style="width:18px;height:18px;font-size:10px;">P</span> Present</span>
        <span><span class="mx mx-a" style="width:18px;height:18px;font-size:10px;">A</span> Absent</span>
+       <span><b class="fl-le">½</b> Half day</span>
        <span><b class="fl-late">L</b> Late</span>
        <span><b class="fl-le">LE</b> Left early</span>
        <span><b class="fl-exc">E</b> Excused</span>
      </div>
-     <div class="mx-note">Read-only overview — to change a day, switch to <b>By day</b> and tap ✎ Edit this day.</div>`;
+     <div class="mx-note">Hours = actual contact hours earned (partial days counted). To change a day, switch to <b>By day</b> and tap ✎ Edit this day, or use <b>＋ Add / edit a day</b> above.</div>`;
 }
 
 // Per-day cards (existing view)
@@ -851,12 +925,13 @@ function renderHistoryDays(){
 
   list.innerHTML = dates.map(d => {
     const rows = byDate[d].slice().sort((a,b) => (a.fields.Title || '').localeCompare(b.fields.Title || ''));
-    let present = 0, absent = 0, late = 0, le = 0, exc = 0;
+    let present = 0, absent = 0, late = 0, le = 0, exc = 0, half = 0;
     const rowHtml = rows.map(r => {
       const rf = r.fields;
       const statusVal = typeof rf.Status === 'object' ? (rf.Status && rf.Status.Value) : (rf.Status || 'Present');
       const { flags } = parseNotes(rf.Notes);
       if(statusVal === 'Present') present++; else absent++;
+      if(flags.halfDay) half++;
       if(flags.late) late++;
       if(flags.leftEarly) le++;
       if(flags.excused) exc++;
@@ -864,6 +939,7 @@ function renderHistoryDays(){
     }).join('');
 
     const extras = [];
+    if(half) extras.push(`${half} half-day`);
     if(late) extras.push(`${late} late`);
     if(le)   extras.push(`${le} left early`);
     if(exc)  extras.push(`${exc} excused`);
@@ -900,6 +976,56 @@ function editSession(dateISO){
   document.getElementById('view-history').style.display = 'none';
   document.getElementById('view-courses').style.display = 'none';
   document.getElementById('view-attendance').style.display = 'block';
+}
+
+// From history, open the marking grid on a blank/default day so a missed
+// class (e.g. the final day on a course that already ended) can be added.
+// Defaults to the course EndDate if it's in the past, else today.
+function addDayFromHistory(){
+  renderAttendance(state.selectedCourse, state.students);
+  const endRaw = state.selectedCourse.fields.EndDate;
+  const endISO = endRaw ? endRaw.split('T')[0] : '';
+  const dateEl = document.getElementById('att-date');
+  // Allow picking any past date up to today
+  dateEl.max = todayISO();
+  const target = (endISO && endISO <= todayISO()) ? endISO : todayISO();
+  dateEl.value = target;
+  applyRecordsForDate(target);
+  document.getElementById('view-history').style.display = 'none';
+  document.getElementById('view-courses').style.display = 'none';
+  document.getElementById('view-attendance').style.display = 'block';
+  showToast('Pick the class date, mark attendance, then Save.');
+}
+
+// Manual end-of-course document generation (backup for courses that ended
+// without the last day being marked at the time). Warns that any unmarked
+// days count as zero hours, so backfill first.
+function confirmManualGenerate(){
+  const course = state.selectedCourse;
+  const name = course.fields.Title || 'this course';
+  openConfirm(
+    'Generate documents?',
+    `This will generate transcripts, audit forms, and certificates for <b>${name}</b> and upload them to Training Records.<br><br><b>Before continuing:</b> make sure every class day is marked. Any day you haven't recorded counts as <b>zero hours</b> for the transcript totals — so backfill missing days first with <b>＋ Add / edit a day</b>.`,
+    'Generate',
+    () => runManualGenerate()
+  );
+}
+async function runManualGenerate(){
+  const course = state.selectedCourse;
+  showLoading(true);
+  try {
+    // Make sure we have the latest attendance for accurate hour sums
+    try { await loadAttendanceRecords(course); } catch(e){ console.warn('Record refresh failed:', e.message); }
+    showToast('Generating attendance report...');
+    try { await generateReport(course.id, true); } catch(e){ console.warn('Report failed:', e.message); }
+    showToast('Generating transcripts, audit forms & certificates...');
+    await triggerTranscriptGeneration(course, state.students);
+    showLoading(false);
+    showToast('Documents requested — they will appear in Training Records shortly.', 'success');
+  } catch(e){
+    showLoading(false);
+    showToast('Generate failed: ' + e.message, 'error');
+  }
 }
 
 // ── AUTH ────────────────────────────────────────
@@ -1119,6 +1245,7 @@ async function generateReport(courseId, silent=false){
       const notes = f.Notes || '';
       let cell = statusVal === 'Present' ? 'P' : 'A';
       const extras = [];
+      if(notes.includes('Half Day')) extras.push('½');
       if(notes.includes('Late')) extras.push('Late');
       if(notes.includes('Left Early')) extras.push('LE');
       if(notes.includes('Excused')) extras.push('Excused');
@@ -1138,9 +1265,11 @@ async function generateReport(courseId, silent=false){
       `""`,
     ];
 
-    const headerRow = ['"Student"', ...dates.map(d => `"${new Date(d + 'T12:00:00').toLocaleDateString('en-US',{month:'numeric',day:'numeric'})}"`)].join(',');
+    // Per-student total actual hours, appended as a trailing column
+    const hourTotals = computeStudentHours(courseTitle);
+    const headerRow = ['"Student"', ...dates.map(d => `"${new Date(d + 'T12:00:00').toLocaleDateString('en-US',{month:'numeric',day:'numeric'})}"`), '"Total Hours"'].join(',');
     const dataRows = Object.entries(studentMap).sort((a,b) => a[0].localeCompare(b[0])).map(([name, att]) => {
-      const cells = [`"${name}"`, ...dates.map(d => `"${att[d] || '-'}"`)];
+      const cells = [`"${name}"`, ...dates.map(d => `"${att[d] || '-'}"`), `"${hourTotals[name] != null ? hourTotals[name] : ''}"`];
       return cells.join(',');
     });
 
@@ -1222,7 +1351,7 @@ function renderAttendance(course, students){
   document.getElementById('att-notes').value = '';
   const tbody = document.getElementById('student-rows');
   if(!students.length){
-    tbody.innerHTML=`<tr><td colspan="6" style="text-align:center;padding:32px;color:var(--gray-500);">No students enrolled yet.</td></tr>`;
+    tbody.innerHTML=`<tr><td colspan="8" style="text-align:center;padding:32px;color:var(--gray-500);">No students enrolled yet.</td></tr>`;
     return;
   }
   tbody.innerHTML = students.map((s,i) => {
@@ -1235,9 +1364,11 @@ function renderAttendance(course, students){
       </td>
       <td><div class="cb-wrap"><div class="cb-custom checked-present" id="cb-${s.id}-present" onclick="toggleCb('${s.id}','present')"></div></div></td>
       <td><div class="cb-wrap"><div class="cb-custom" id="cb-${s.id}-absent" onclick="toggleCb('${s.id}','absent')"></div></div></td>
+      <td><div class="cb-wrap"><div class="cb-custom" id="cb-${s.id}-halfday" onclick="toggleCb('${s.id}','halfDay')"></div></div></td>
       <td><div class="cb-wrap"><div class="cb-custom" id="cb-${s.id}-late" onclick="toggleCb('${s.id}','late')"></div></div></td>
       <td><div class="cb-wrap"><div class="cb-custom" id="cb-${s.id}-leftearly" onclick="toggleCb('${s.id}','leftEarly')"></div></div></td>
       <td><div class="cb-wrap"><div class="cb-custom" id="cb-${s.id}-excused" onclick="toggleCb('${s.id}','excused')"></div></div></td>
+      <td><input type="number" step="0.25" min="0" class="hours-input" id="hrs-${s.id}" style="display:none;" onchange="onHoursEdit('${s.id}')" title="Hours attended"></td>
     </tr>`;
   }).join('');
 }
@@ -1246,16 +1377,62 @@ function renderAttendance(course, students){
 function toggleCb(studentId, field){
   const a = state.attendance[studentId];
   if(!a) return;
+  const courseName = state.selectedCourse.fields.Title;
+
   if(field === 'present'){
     a.present = !a.present;
-    if(a.present) a.absent = false;
+    if(a.present){ a.absent = false; }
   } else if(field === 'absent'){
     a.absent = !a.absent;
-    if(a.absent) a.present = false;
+    if(a.absent){
+      a.present = false;
+      // Absent = 0 hours; clear partial flags/hours
+      a.late = a.leftEarly = a.halfDay = false;
+      a.hours = null;
+    }
+  } else if(field === 'halfDay'){
+    a.halfDay = !a.halfDay;
+    if(a.halfDay){
+      a.present = true; a.absent = false;
+      a.hours = halfDayHours(courseName);   // pre-fill 4 (D) / 1.5 (E)
+    } else {
+      a.hours = null;
+    }
   } else {
+    // late / leftEarly
     a[field] = !a[field];
   }
+
+  syncHoursField(studentId);
   refreshRow(studentId);
+}
+
+// Show the hours box whenever any partial flag is set; hide + clear otherwise.
+function syncHoursField(studentId){
+  const a = state.attendance[studentId];
+  const el = document.getElementById(`hrs-${studentId}`);
+  if(!a || !el) return;
+  const courseName = state.selectedCourse.fields.Title;
+  const partial = a.halfDay || a.late || a.leftEarly;
+  if(partial && !a.absent){
+    el.style.display = '';
+    if(a.hours == null){
+      a.hours = a.halfDay ? halfDayHours(courseName) : perDayHours(courseName);
+    }
+    el.value = a.hours;
+  } else {
+    el.style.display = 'none';
+    a.hours = null;
+  }
+}
+
+// Instructor typed a custom number into the hours box
+function onHoursEdit(studentId){
+  const a = state.attendance[studentId];
+  const el = document.getElementById(`hrs-${studentId}`);
+  if(!a || !el) return;
+  const n = parseFloat(el.value);
+  a.hours = isNaN(n) ? null : n;
 }
 
 // ── SUBMIT ───────────────────────────────────────
@@ -1307,9 +1484,14 @@ async function submitAttendance(){
       const a = state.attendance[student.id];
       const statusVal = a.present ? 'Present' : 'Absent';
       const extras = [];
+      if(a.halfDay) extras.push('Half Day');
       if(a.late) extras.push('Late');
       if(a.leftEarly) extras.push('Left Early');
       if(a.excused) extras.push('Excused');
+      // Persist the actual hours whenever a partial flag applied
+      if((a.halfDay || a.late || a.leftEarly) && !a.absent && a.hours != null){
+        extras.push('Hours:' + a.hours);
+      }
       const notesFull = [notes, ...extras].filter(Boolean).join(' | ');
       const studentSpId = student.fields.id;
       const fieldsObj = {
@@ -1394,7 +1576,17 @@ async function triggerTranscriptGeneration(course, students){
     const endDate = course.fields.EndDate 
       ? new Date(course.fields.EndDate).toLocaleDateString('en-US') 
       : '';
-    const studentNames = students.map(s => s.fields.Title).join(',');
+
+    // Each student carries their actual summed contact hours as "Name::hours"
+    // so the transcript prints real earned hours, not the flat scheduled total.
+    // Students with no attendance records simply omit the suffix (transcript
+    // then falls back to the flat course hours on the Python side).
+    const hourTotals = computeStudentHours(courseTitle);
+    const studentNames = students.map(s => {
+      const nm = s.fields.Title || '';
+      const h = hourTotals[nm];
+      return (h != null) ? `${nm}::${h}` : nm;
+    }).join(',');
 
     // POST to the Supabase Edge Function proxy, which holds the GitHub PAT
     // server-side and issues the repository_dispatch to psi-pm/Transcript-Generator.
