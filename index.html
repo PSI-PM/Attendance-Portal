@@ -1023,31 +1023,79 @@ function addDayFromHistory(){
   showToast('Pick the class date, mark attendance, then Save.');
 }
 
-// Manual end-of-course document generation (backup for courses that ended
-// without the last day being marked at the time). Warns that any unmarked
-// days count as zero hours, so backfill first.
+// Manual end-of-course document generation. This does NOT use a separate
+// path — it replays the exact last-day save so the SAME Power Automate flow
+// fires (attendance write → flow → GitHub). It re-saves the already-recorded
+// EndDate attendance (or lets you know if the last day was never marked).
 function confirmManualGenerate(){
   const course = state.selectedCourse;
   const name = course.fields.Title || 'this course';
+  const endISO = course.fields.EndDate ? course.fields.EndDate.split('T')[0] : '';
   openConfirm(
     'Generate documents?',
-    `This will generate transcripts, audit forms, and certificates for <b>${name}</b> and upload them to Training Records.<br><br><b>Before continuing:</b> make sure every class day is marked. Any day you haven't recorded counts as <b>zero hours</b> for the transcript totals — so backfill missing days first with <b>＋ Add / edit a day</b>.`,
+    `This re-saves the final day's attendance for <b>${name}</b>, which fires the same process as marking the last day live — generating transcripts, audit forms, and certificates into Training Records.<br><br><b>Before continuing:</b> every class day should already be marked. Any unmarked day counts as <b>zero hours</b> on the transcript, so backfill missing days first with <b>＋ Add / edit a day</b>. The last class day (<b>${endISO || 'course end date'}</b>) must be marked for this to run.`,
     'Generate',
     () => runManualGenerate()
   );
 }
 async function runManualGenerate(){
   const course = state.selectedCourse;
+  const endISO = course.fields.EndDate ? course.fields.EndDate.split('T')[0] : '';
+  if(!endISO){
+    showToast('This course has no End Date set, so the last day can\'t be identified.', 'error');
+    return;
+  }
   showLoading(true);
   try {
-    // Make sure we have the latest attendance for accurate hour sums
-    try { await loadAttendanceRecords(course); } catch(e){ console.warn('Record refresh failed:', e.message); }
-    showToast('Generating attendance report...');
-    try { await generateReport(course.id, true); } catch(e){ console.warn('Report failed:', e.message); }
-    showToast('Generating transcripts, audit forms & certificates...');
-    await triggerTranscriptGeneration(course, state.students);
+    // Pull the latest attendance so we replay the real saved last-day records
+    await loadAttendanceRecords(course);
+
+    // Find the students who have a saved record ON the end date — that's the
+    // "last day" we're going to re-save to fire the flow.
+    const lastDayRecs = state.attendanceRecords.filter(r => recordDateISO(r.fields) === endISO);
+    if(!lastDayRecs.length){
+      showLoading(false);
+      openConfirm(
+        'Last day not marked',
+        `No attendance is recorded for the final class day (<b>${endISO}</b>). Documents generate off the last-day save, so there's nothing to replay yet.<br><br>Use <b>＋ Add / edit a day</b> to mark ${endISO}, then Save — that fires generation automatically.`,
+        'OK',
+        () => {}
+      );
+      return;
+    }
+
+    // Re-save each last-day record exactly as-is. Re-writing the SharePoint
+    // attendance item is what re-triggers the Power Automate flow — the same
+    // path a normal last-day save takes. We PATCH the same fields back, which
+    // counts as an update and fires the trigger.
+    showToast('Re-saving final day to trigger generation...');
+    for(const rec of lastDayRecs){
+      const f = rec.fields;
+      const fieldsObj = {
+        Title:           f.Title || '',
+        CourseLookupId:  String(f.CourseLookupId || course.fields.id),
+        StudentLookupId: String(f.StudentLookupId || ''),
+        ClassDate:       endISO,
+        Status:          (typeof f.Status === 'object' ? (f.Status && f.Status.Value) : f.Status) || 'Present',
+        Notes:           f.Notes || '',
+      };
+      await graphPatch(
+        `/sites/${CONFIG.siteHostname},${CONFIG.siteId}/lists/${CONFIG.attendanceListId}/items/${rec.id}/fields`,
+        fieldsObj
+      );
+    }
+
+    // Recompute + write Total Hours so the transcript hours are current, same
+    // as the live last-day save does before the flow reads them.
+    try { await writeTotalHoursToStudents(course); }
+    catch(e){ console.warn('Total Hours write failed:', e.message); }
+
+    // Also regenerate the CSV attendance report, matching the live path.
+    try { await generateReport(course.id, true); }
+    catch(e){ console.warn('Report failed:', e.message); }
+
     showLoading(false);
-    showToast('Documents requested — they will appear in Training Records shortly.', 'success');
+    showToast('Final day re-saved — documents will generate shortly, same as a last-day save.', 'success');
   } catch(e){
     showLoading(false);
     showToast('Generate failed: ' + e.message, 'error');
