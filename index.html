@@ -470,6 +470,7 @@ let state = {
   attendanceRecords: [],
   withdrawnIds: new Set(),
   withdrawnNames: new Set(),
+  withdrawnStudents: [],
 };
 
 // ── UTILS ───────────────────────────────────────
@@ -593,6 +594,21 @@ async function writeTotalHoursToStudents(course){
       console.warn(`Total Hours write failed for ${name}:`, e.message);
     }
   }
+  // Withdrawal voids all hours — stamp a hard 0 so every downstream consumer
+  // (flow payload, transcript) reports zero for withdrawn students.
+  for(const student of (state.withdrawnStudents || [])){
+    const name = student.fields.Title || '';
+    try {
+      await graphPatch(
+        `/sites/${CONFIG.siteHostname},${CONFIG.siteId}/lists/${CONFIG.studentsListId}/items/${student.id}/fields`,
+        { TotalHours: 0 }
+      );
+      student.fields.TotalHours = 0;
+      written++;
+    } catch(e){
+      console.warn(`Total Hours (withdrawn) write failed for ${name}:`, e.message);
+    }
+  }
   return written;
 }
 
@@ -616,6 +632,7 @@ async function prepareCourse(course){
   state.attendance = {};
   state.withdrawnIds = new Set();
   state.withdrawnNames = new Set();
+  state.withdrawnStudents = [];
   const data = await graphGetAll(
     `/sites/${CONFIG.siteHostname},${CONFIG.siteId}/lists/${CONFIG.studentsListId}/items?expand=fields`
   );
@@ -633,17 +650,22 @@ async function prepareCourse(course){
   });
   // Resolve the renamed status column once (uses a sample row for the fallback sniff)
   await resolveStatusField(enrolled[0] && enrolled[0].fields);
-  // Split off withdrawn students — hidden from the grid AND from history
+  // Split off withdrawn students — hidden from the grid AND from history,
+  // but retained in state.withdrawnStudents so end-of-course generation can
+  // still issue them a transcript showing zero hours (no cert, no audit form).
   const active = [];
+  const withdrawn = [];
   enrolled.forEach(s => {
     if(isWithdrawn(s.fields)){
       state.withdrawnIds.add(String(s.fields.id || s.id));
       if(s.fields.Title) state.withdrawnNames.add(s.fields.Title);
+      withdrawn.push(s);
     } else {
       active.push(s);
     }
   });
   state.students = active;
+  state.withdrawnStudents = withdrawn;
   await loadAttendanceRecords(course);
 }
 
@@ -1064,14 +1086,19 @@ async function runManualGenerate(){
       return;
     }
 
-    // Capture the exact last-day data, then DELETE and RE-CREATE those records.
-    // The Power Automate trigger fires on item CREATION, so an update (PATCH)
-    // would never fire it — re-creating does. Same data, new items, real
-    // creation event → the flow runs exactly as it does on a live last-day save.
+    // Capture the exact last-day data, then DELETE and RE-CREATE each record.
+    // The Power Automate trigger is GetOnNewItems — it fires on item CREATION
+    // only, so an update (PATCH) never wakes it. Re-creating produces a genuine
+    // creation event, exactly like marking the last day by hand.
+    //
+    // Each record is handled INDIVIDUALLY: delete then immediately re-create
+    // that same student, so a mid-loop failure can never leave a set of students
+    // deleted with nothing written back.
     const snapshots = lastDayRecs.map(rec => {
       const f = rec.fields;
       return {
         id: rec.id,
+        name: f.Title || '',
         fields: {
           Title:           f.Title || '',
           CourseLookupId:  String(f.CourseLookupId || course.fields.id),
@@ -1088,33 +1115,59 @@ async function runManualGenerate(){
     try { await writeTotalHoursToStudents(course); }
     catch(e){ console.warn('Total Hours write failed:', e.message); }
 
-    showToast('Re-creating final day records to trigger generation...');
-    // Delete first so we don't end up with duplicate rows for the same day.
+    showToast(`Re-creating ${snapshots.length} final-day record(s)...`);
+    const failures = [];
+    let recreated = 0;
+
     for(const snap of snapshots){
+      const itemsPath = `/sites/${CONFIG.siteHostname},${CONFIG.siteId}/lists/${CONFIG.attendanceListId}/items`;
+      let deleted = false;
       try {
-        await graphDelete(
-          `/sites/${CONFIG.siteHostname},${CONFIG.siteId}/lists/${CONFIG.attendanceListId}/items/${snap.id}`
-        );
-      } catch(e){ console.warn('Delete failed for record', snap.id, e.message); }
-    }
-    // Re-create — each POST is a creation event the flow's trigger listens for.
-    for(const snap of snapshots){
-      await graphPost(
-        `/sites/${CONFIG.siteHostname},${CONFIG.siteId}/lists/${CONFIG.attendanceListId}/items`,
-        { fields: snap.fields }
-      );
+        await graphDelete(`${itemsPath}/${snap.id}`);
+        deleted = true;
+      } catch(e){
+        console.error(`Delete failed for ${snap.name} (item ${snap.id}):`, e.message);
+        failures.push(`${snap.name}: delete failed`);
+        continue;                       // never orphan: leave the original intact
+      }
+      // Immediately re-create this student's record. Retry once, because losing
+      // a row here would mean deleted attendance with no replacement.
+      let created = false;
+      for(let attempt = 1; attempt <= 2 && !created; attempt++){
+        try {
+          await graphPost(itemsPath, { fields: snap.fields });
+          created = true;
+          recreated++;
+        } catch(e){
+          console.error(`Re-create attempt ${attempt} failed for ${snap.name}:`, e.message);
+          if(attempt === 2) failures.push(`${snap.name}: RE-CREATE FAILED — record was deleted`);
+        }
+      }
     }
 
     // Refresh local cache so history/grid reflect the new item IDs
     try { await loadAttendanceRecords(course); }
     catch(e){ console.warn('Record refresh failed:', e.message); }
 
-    // Also regenerate the CSV attendance report, matching the live path.
+    showLoading(false);
+    if(failures.length){
+      // Surface problems loudly — silent failure here means missing attendance.
+      openConfirm(
+        'Some records had problems',
+        `${recreated} of ${snapshots.length} final-day records were re-created.<br><br>` +
+        `<b>Issues:</b><br>${failures.join('<br>')}<br><br>` +
+        `Any student listed as "RE-CREATE FAILED" no longer has a record for ${endISO} — re-mark that day with <b>＋ Add / edit a day</b>.`,
+        'OK',
+        () => {}
+      );
+      return;
+    }
+
+    // Regenerate the CSV attendance report, matching the live last-day path.
     try { await generateReport(course.id, true); }
     catch(e){ console.warn('Report failed:', e.message); }
 
-    showLoading(false);
-    showToast('Final day re-created — documents will generate shortly, same as a last-day save.', 'success');
+    showToast(`Final day re-created for ${recreated} student(s) — documents will generate shortly.`, 'success');
   } catch(e){
     showLoading(false);
     showToast('Generate failed: ' + e.message, 'error');
@@ -1145,7 +1198,7 @@ async function getToken(){
 }
 
 function handleLogout(){
-  state = { user:null, accessToken:null, courses:[], selectedCourse:null, students:[], attendance:{}, attendanceRecords:[], withdrawnIds:new Set(), withdrawnNames:new Set() };
+  state = { user:null, accessToken:null, courses:[], selectedCourse:null, students:[], attendance:{}, attendanceRecords:[], withdrawnIds:new Set(), withdrawnNames:new Set(), withdrawnStudents:[] };
   msalApp.logoutRedirect({ postLogoutRedirectUri: window.location.href });
 }
 
@@ -1684,11 +1737,22 @@ async function triggerTranscriptGeneration(course, students){
     // Students with no attendance records simply omit the suffix (transcript
     // then falls back to the flat course hours on the Python side).
     const hourTotals = computeStudentHours(courseTitle);
-    const studentNames = students.map(s => {
+    const activeTokens = students.map(s => {
       const nm = s.fields.Title || '';
       const h = hourTotals[nm];
       return (h != null) ? `${nm}::${h}` : nm;
-    }).join(',');
+    });
+
+    // Withdrawn students still get a TRANSCRIPT showing zero hours, but no
+    // certificate and no audit form. The trailing "::W" marks them so the
+    // generator knows to skip those two documents. Withdrawal voids all hours,
+    // hence a hard 0 regardless of what they attended before withdrawing.
+    const withdrawnTokens = (state.withdrawnStudents || []).map(s => {
+      const nm = s.fields.Title || '';
+      return nm ? `${nm}::0::W` : '';
+    }).filter(Boolean);
+
+    const studentNames = [...activeTokens, ...withdrawnTokens].join(',');
 
     // POST to the Supabase Edge Function proxy, which holds the GitHub PAT
     // server-side and issues the repository_dispatch to psi-pm/Transcript-Generator.
@@ -1754,6 +1818,7 @@ function showCourses(){
   state.attendanceRecords = [];
   state.withdrawnIds = new Set();
   state.withdrawnNames = new Set();
+  state.withdrawnStudents = [];
   document.getElementById('view-attendance').style.display = 'none';
   document.getElementById('view-history').style.display = 'none';
   document.getElementById('view-courses').style.display = 'block';
