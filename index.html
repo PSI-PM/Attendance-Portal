@@ -1064,38 +1064,57 @@ async function runManualGenerate(){
       return;
     }
 
-    // Re-save each last-day record exactly as-is. Re-writing the SharePoint
-    // attendance item is what re-triggers the Power Automate flow — the same
-    // path a normal last-day save takes. We PATCH the same fields back, which
-    // counts as an update and fires the trigger.
-    showToast('Re-saving final day to trigger generation...');
-    for(const rec of lastDayRecs){
+    // Capture the exact last-day data, then DELETE and RE-CREATE those records.
+    // The Power Automate trigger fires on item CREATION, so an update (PATCH)
+    // would never fire it — re-creating does. Same data, new items, real
+    // creation event → the flow runs exactly as it does on a live last-day save.
+    const snapshots = lastDayRecs.map(rec => {
       const f = rec.fields;
-      const fieldsObj = {
-        Title:           f.Title || '',
-        CourseLookupId:  String(f.CourseLookupId || course.fields.id),
-        StudentLookupId: String(f.StudentLookupId || ''),
-        ClassDate:       endISO,
-        Status:          (typeof f.Status === 'object' ? (f.Status && f.Status.Value) : f.Status) || 'Present',
-        Notes:           f.Notes || '',
+      return {
+        id: rec.id,
+        fields: {
+          Title:           f.Title || '',
+          CourseLookupId:  String(f.CourseLookupId || course.fields.id),
+          StudentLookupId: String(f.StudentLookupId || ''),
+          ClassDate:       endISO,
+          Status:          (typeof f.Status === 'object' ? (f.Status && f.Status.Value) : f.Status) || 'Present',
+          Notes:           f.Notes || '',
+        }
       };
-      await graphPatch(
-        `/sites/${CONFIG.siteHostname},${CONFIG.siteId}/lists/${CONFIG.attendanceListId}/items/${rec.id}/fields`,
-        fieldsObj
+    });
+
+    // Write Total Hours BEFORE re-creating, so the value is already in place
+    // when the flow fires off the new records and reads the student list.
+    try { await writeTotalHoursToStudents(course); }
+    catch(e){ console.warn('Total Hours write failed:', e.message); }
+
+    showToast('Re-creating final day records to trigger generation...');
+    // Delete first so we don't end up with duplicate rows for the same day.
+    for(const snap of snapshots){
+      try {
+        await graphDelete(
+          `/sites/${CONFIG.siteHostname},${CONFIG.siteId}/lists/${CONFIG.attendanceListId}/items/${snap.id}`
+        );
+      } catch(e){ console.warn('Delete failed for record', snap.id, e.message); }
+    }
+    // Re-create — each POST is a creation event the flow's trigger listens for.
+    for(const snap of snapshots){
+      await graphPost(
+        `/sites/${CONFIG.siteHostname},${CONFIG.siteId}/lists/${CONFIG.attendanceListId}/items`,
+        { fields: snap.fields }
       );
     }
 
-    // Recompute + write Total Hours so the transcript hours are current, same
-    // as the live last-day save does before the flow reads them.
-    try { await writeTotalHoursToStudents(course); }
-    catch(e){ console.warn('Total Hours write failed:', e.message); }
+    // Refresh local cache so history/grid reflect the new item IDs
+    try { await loadAttendanceRecords(course); }
+    catch(e){ console.warn('Record refresh failed:', e.message); }
 
     // Also regenerate the CSV attendance report, matching the live path.
     try { await generateReport(course.id, true); }
     catch(e){ console.warn('Report failed:', e.message); }
 
     showLoading(false);
-    showToast('Final day re-saved — documents will generate shortly, same as a last-day save.', 'success');
+    showToast('Final day re-created — documents will generate shortly, same as a last-day save.', 'success');
   } catch(e){
     showLoading(false);
     showToast('Generate failed: ' + e.message, 'error');
@@ -1702,6 +1721,17 @@ async function triggerTranscriptGeneration(course, students){
     console.warn('Transcript trigger error:', e.message);
     return false;
   }
+}
+
+// ── GRAPH DELETE ────────────────────────────────
+async function graphDelete(path){
+  const token = await getToken();
+  const res = await fetch(`https://graph.microsoft.com/v1.0${path}`,{
+    method:'DELETE',
+    headers:{ Authorization:`Bearer ${token}` },
+  });
+  if(!res.ok && res.status !== 204) throw new Error(await res.text());
+  return true;
 }
 
 // ── GRAPH PATCH ─────────────────────────────────
