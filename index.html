@@ -570,6 +570,32 @@ function computeStudentHours(courseName){
   return totals;
 }
 
+// Write each active student's summed contact hours to their Students-list
+// "Total Hours" column (internal name: TotalHours). Called on the last day,
+// right before generation, so the Power Automate flow reads a fresh, complete
+// number and stamps it on the transcript. Matches attendance-record Titles to
+// enrolled student items; failures per student are logged, never fatal.
+async function writeTotalHoursToStudents(course){
+  const totals = computeStudentHours(course.fields.Title);
+  let written = 0;
+  for(const student of state.students){
+    const name = student.fields.Title || '';
+    const hrs = totals[name];
+    if(hrs == null) continue;                 // no attendance for this student → leave as-is
+    try {
+      await graphPatch(
+        `/sites/${CONFIG.siteHostname},${CONFIG.siteId}/lists/${CONFIG.studentsListId}/items/${student.id}/fields`,
+        { TotalHours: hrs }
+      );
+      student.fields.TotalHours = hrs;        // keep local copy in sync
+      written++;
+    } catch(e){
+      console.warn(`Total Hours write failed for ${name}:`, e.message);
+    }
+  }
+  return written;
+}
+
 // Load all attendance rows for a course into state (powers marking prefill + history)
 async function loadAttendanceRecords(course){
   const courseNumId = String(course.fields.id || course.id || '');
@@ -1528,6 +1554,15 @@ async function submitAttendance(){
     const isLastDay = courseEndDate && classDate === courseEndDate.split('T')[0];
 
     if(isLastDay){
+      // Stamp each student's total contact hours onto their Student record FIRST,
+      // so the flow (triggered by the attendance write) reads a complete value
+      // and the transcript hours match actual attendance.
+      try {
+        showToast('Calculating final attendance hours...');
+        await writeTotalHoursToStudents(state.selectedCourse);
+      } catch(e){
+        console.warn('Total Hours write failed:', e.message);
+      }
       try {
         showToast('Last class day — generating attendance report...');
         await generateReport(state.selectedCourse.id, true);
