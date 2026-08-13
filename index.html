@@ -459,6 +459,11 @@ const msalApp = new msal.PublicClientApplication({
   cache: { cacheLocation: 'localStorage' },
 });
 
+// Deep-link support: the Hub's course popup links here with ?course=<course number>.
+// Capture it now (it survives the login redirect via the URL) and auto-open that
+// course once the list has loaded.
+const _pendingCourseNumber = (new URLSearchParams(window.location.search).get('course') || '').trim();
+
 // ── STATE ───────────────────────────────────────
 let state = {
   user: null,
@@ -1258,6 +1263,7 @@ async function loadCourses(){
     );
     state.courses = data.value || [];
     renderCourses(state.courses);
+    maybeOpenPendingCourse();
   } catch(e) {
     // If filter fails, load all courses as fallback
     try {
@@ -1266,6 +1272,7 @@ async function loadCourses(){
       );
       state.courses = data.value || [];
       renderCourses(state.courses);
+      maybeOpenPendingCourse();
     } catch(e2){
       showToast('Failed to load courses: ' + e2.message, 'error');
     }
@@ -1465,6 +1472,19 @@ async function generateReport(courseId, silent=false){
 }
 
 // ── STUDENTS ─────────────────────────────────────
+// If the Hub deep-linked to a specific course number, open it automatically.
+// Runs after courses load; matches on course number (Title), case-insensitive.
+// Cleared after firing so returning to the course list doesn't re-trigger it.
+let _pendingConsumed = false;
+function maybeOpenPendingCourse(){
+  if (_pendingConsumed || !_pendingCourseNumber) return;
+  const match = (state.courses || []).find(c => {
+    const t = c.fields && c.fields.Title ? String(c.fields.Title).trim().toLowerCase() : '';
+    return t === _pendingCourseNumber.toLowerCase();
+  });
+  if (match){ _pendingConsumed = true; selectCourse(match.id); }
+}
+
 async function selectCourse(courseId){
   const course = state.courses.find(c => c.id === courseId);
   if(!course) return;
