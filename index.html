@@ -352,6 +352,15 @@ input,textarea,select{font-family:inherit;}
         <div class="empty-state"><div class="empty-icon">📋</div><div class="empty-title">Loading courses…</div></div>
       </div>
     </div>
+    <!-- DEEP-LINK LOADING (shown immediately when opened via ?course=) -->
+    <div id="view-deeplink" style="display:none;">
+      <div class="page-eyebrow">Attendance Portal</div>
+      <h1 class="page-title">Opening course…</h1>
+      <p class="page-sub" id="deeplink-sub">Loading <span id="deeplink-course"></span> — this takes a few seconds.</p>
+      <div class="courses-grid">
+        <div class="empty-state"><div class="empty-icon">⏳</div><div class="empty-title">Opening <span id="deeplink-course2"></span>…</div><div class="empty-sub">Fetching the class roster and attendance.</div></div>
+      </div>
+    </div>
     <!-- ATTENDANCE VIEW -->
     <div id="view-attendance" style="display:none;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px;flex-wrap:wrap;">
@@ -1213,6 +1222,16 @@ function enterApp(){
   document.getElementById('header-name').textContent = name;
   document.getElementById('today-badge').textContent = '📅 ' + formatDate(new Date());
   showScreen('screen-app');
+  // Deep-link: show an immediate "Opening <course>…" state and hide the course
+  // list, so the user never sits looking at the grid while the class loads.
+  if (_pendingCourseNumber){
+    document.getElementById('view-courses').style.display = 'none';
+    document.getElementById('view-attendance').style.display = 'none';
+    document.getElementById('view-history').style.display = 'none';
+    document.getElementById('deeplink-course').textContent = _pendingCourseNumber;
+    document.getElementById('deeplink-course2').textContent = _pendingCourseNumber;
+    document.getElementById('view-deeplink').style.display = 'block';
+  }
   loadCourses();
 }
 
@@ -1482,7 +1501,18 @@ function maybeOpenPendingCourse(){
     const t = c.fields && c.fields.Title ? String(c.fields.Title).trim().toLowerCase() : '';
     return t === _pendingCourseNumber.toLowerCase();
   });
-  if (match){ _pendingConsumed = true; selectCourse(match.id); }
+  _pendingConsumed = true;
+  const dl = document.getElementById('view-deeplink');
+  if (match){
+    if (dl) dl.style.display = 'none';        // attendance view takes over
+    selectCourse(match.id);
+  } else {
+    // Course number didn't match any course — fall back to the normal list
+    // instead of leaving the "Opening…" state up forever.
+    if (dl) dl.style.display = 'none';
+    document.getElementById('view-courses').style.display = 'block';
+    showToast(`Couldn't find course "${_pendingCourseNumber}" — showing all courses.`, 'error');
+  }
 }
 
 async function selectCourse(courseId){
