@@ -1231,8 +1231,42 @@ function enterApp(){
     document.getElementById('deeplink-course').textContent = _pendingCourseNumber;
     document.getElementById('deeplink-course2').textContent = _pendingCourseNumber;
     document.getElementById('view-deeplink').style.display = 'block';
+    openDeepLinkCourseFast();   // fetch only that one course, skip loading the whole list
+    return;
   }
   loadCourses();
+}
+
+// Fast path for a ?course= deep-link: query SharePoint for JUST that one course by
+// number instead of pulling the entire course list, then open it directly. Falls
+// back to the normal full-list load if the targeted query finds nothing (mistyped
+// course, or the filter isn't supported), so behavior degrades safely.
+async function openDeepLinkCourseFast(){
+  try {
+    const filter = encodeURIComponent(`fields/Title eq '${_pendingCourseNumber.replace(/'/g, "''")}'`);
+    const token = await getToken();
+    // SharePoint may treat Title as non-indexed; this Prefer header lets the
+    // filter run anyway. If it still fails, we fall back to the full load below.
+    const res = await fetch(
+      `https://graph.microsoft.com/v1.0/sites/${CONFIG.siteHostname},${CONFIG.siteId}/lists/${CONFIG.coursesListId}/items?expand=fields&$filter=${filter}`,
+      { headers:{ Authorization:`Bearer ${token}`, Prefer:'HonorNonIndexedQueriesWarningMayFailRandomly' } }
+    );
+    if (res.ok){
+      const data = await res.json();
+      const hit = (data.value || [])[0];
+      if (hit){
+        state.courses = [hit];
+        _pendingConsumed = true;
+        const dl = document.getElementById('view-deeplink');
+        if (dl) dl.style.display = 'none';
+        await selectCourse(hit.id);
+        return;
+      }
+    }
+  } catch(e){
+    console.warn('Deep-link fast path failed, falling back to full course load:', e && e.message);
+  }
+  loadCourses(); // fallback: load everything, then maybeOpenPendingCourse() opens it
 }
 
 // ── GRAPH ────────────────────────────────────────
