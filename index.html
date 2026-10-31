@@ -352,15 +352,6 @@ input,textarea,select{font-family:inherit;}
         <div class="empty-state"><div class="empty-icon">📋</div><div class="empty-title">Loading courses…</div></div>
       </div>
     </div>
-    <!-- DEEP-LINK LOADING (shown immediately when opened via ?course=) -->
-    <div id="view-deeplink" style="display:none;">
-      <div class="page-eyebrow">Attendance Portal</div>
-      <h1 class="page-title">Opening course…</h1>
-      <p class="page-sub" id="deeplink-sub">Loading <span id="deeplink-course"></span> — this takes a few seconds.</p>
-      <div class="courses-grid">
-        <div class="empty-state"><div class="empty-icon">⏳</div><div class="empty-title">Opening <span id="deeplink-course2"></span>…</div><div class="empty-sub">Fetching the class roster and attendance.</div></div>
-      </div>
-    </div>
     <!-- ATTENDANCE VIEW -->
     <div id="view-attendance" style="display:none;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px;flex-wrap:wrap;">
@@ -468,11 +459,6 @@ const msalApp = new msal.PublicClientApplication({
   cache: { cacheLocation: 'localStorage' },
 });
 
-// Deep-link support: the Hub's course popup links here with ?course=<course number>.
-// Capture it now (it survives the login redirect via the URL) and auto-open that
-// course once the list has loaded.
-const _pendingCourseNumber = (new URLSearchParams(window.location.search).get('course') || '').trim();
-
 // ── STATE ───────────────────────────────────────
 let state = {
   user: null,
@@ -504,6 +490,35 @@ function formatDateShort(d){return d.toLocaleDateString('en-US',{month:'short',d
 function todayISO(){
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
+
+// Read a SharePoint field that may be a plain string, a single Choice object
+// ({Value:"X"}), or a MULTI-choice array ([{Value:"X"},{Value:"Y"}] or
+// ["X","Y"]). Multi-select columns are why a plain `.Value` read returns
+// "undefined" — an array has no .Value. Returns a comma-joined string.
+function choiceText(raw){
+  if(raw == null) return '';
+  if(Array.isArray(raw)){
+    return raw.map(v => choiceText(v)).filter(Boolean).join(', ');
+  }
+  if(typeof raw === 'object'){
+    return raw.Value || raw.LookupValue || raw.DisplayName || '';
+  }
+  return String(raw);
+}
+
+// Map each student's NAME to their Client, for the attendance report.
+// Draws on both active and withdrawn students so every row on the report can
+// be labelled, not just the currently-enrolled ones.
+function buildClientLookup(){
+  const map = {};
+  const all = [...(state.students || []), ...(state.withdrawnStudents || [])];
+  all.forEach(s => {
+    const nm = s.fields.Title || '';
+    if(!nm) return;
+    map[nm] = choiceText(s.fields.Client);
+  });
+  return map;
 }
 
 // Full scheduled hours for one class DAY, from the course-name prefix.
@@ -569,18 +584,13 @@ function recordHours(f, courseName){
   return perDayHours(courseName);
 }
 
-// Sum each student's actual hours across all their saved days.
+// Sum each non-withdrawn student's actual hours across all their saved days.
 // Returns { studentName: totalHours }.
-//
-// includeWithdrawn: history views and the CSV report hide withdrawn students, so
-// they default to excluded. Document generation needs them INCLUDED — a student
-// who attended two days and then withdrew has earned those hours and gets a
-// transcript for them. Only the certificate and audit form are suppressed.
-function computeStudentHours(courseName, includeWithdrawn = false){
+function computeStudentHours(courseName){
   const totals = {};
   state.attendanceRecords.forEach(r => {
     const f = r.fields;
-    if(!includeWithdrawn && isWithdrawnRecord(f)) return;
+    if(isWithdrawnRecord(f)) return;
     const name = f.Title || '';
     if(!name) return;
     totals[name] = (totals[name] || 0) + recordHours(f, courseName);
@@ -596,9 +606,7 @@ function computeStudentHours(courseName, includeWithdrawn = false){
 // number and stamps it on the transcript. Matches attendance-record Titles to
 // enrolled student items; failures per student are logged, never fatal.
 async function writeTotalHoursToStudents(course){
-  // Withdrawn students are included: their earned hours are real and belong on
-  // their transcript.
-  const totals = computeStudentHours(course.fields.Title, true);
+  const totals = computeStudentHours(course.fields.Title);
   let written = 0;
   for(const student of state.students){
     const name = student.fields.Title || '';
@@ -615,20 +623,16 @@ async function writeTotalHoursToStudents(course){
       console.warn(`Total Hours write failed for ${name}:`, e.message);
     }
   }
-  // Withdrawn students keep the hours they actually attended. A student who sat
-  // through two days before withdrawing earned those hours and receives a
-  // transcript showing them; the withdrawal only suppresses the certificate and
-  // audit form. A withdrawn student with no attendance sums to 0 naturally and
-  // receives no documents at all.
+  // Withdrawal voids all hours — stamp a hard 0 so every downstream consumer
+  // (flow payload, transcript) reports zero for withdrawn students.
   for(const student of (state.withdrawnStudents || [])){
     const name = student.fields.Title || '';
-    const hrs = totals[name] != null ? totals[name] : 0;
     try {
       await graphPatch(
         `/sites/${CONFIG.siteHostname},${CONFIG.siteId}/lists/${CONFIG.studentsListId}/items/${student.id}/fields`,
-        { TotalHours: hrs }
+        { TotalHours: 0 }
       );
-      student.fields.TotalHours = hrs;
+      student.fields.TotalHours = 0;
       written++;
     } catch(e){
       console.warn(`Total Hours (withdrawn) write failed for ${name}:`, e.message);
@@ -1233,51 +1237,7 @@ function enterApp(){
   document.getElementById('header-name').textContent = name;
   document.getElementById('today-badge').textContent = '📅 ' + formatDate(new Date());
   showScreen('screen-app');
-  // Deep-link: show an immediate "Opening <course>…" state and hide the course
-  // list, so the user never sits looking at the grid while the class loads.
-  if (_pendingCourseNumber){
-    document.getElementById('view-courses').style.display = 'none';
-    document.getElementById('view-attendance').style.display = 'none';
-    document.getElementById('view-history').style.display = 'none';
-    document.getElementById('deeplink-course').textContent = _pendingCourseNumber;
-    document.getElementById('deeplink-course2').textContent = _pendingCourseNumber;
-    document.getElementById('view-deeplink').style.display = 'block';
-    openDeepLinkCourseFast();   // fetch only that one course, skip loading the whole list
-    return;
-  }
   loadCourses();
-}
-
-// Fast path for a ?course= deep-link: query SharePoint for JUST that one course by
-// number instead of pulling the entire course list, then open it directly. Falls
-// back to the normal full-list load if the targeted query finds nothing (mistyped
-// course, or the filter isn't supported), so behavior degrades safely.
-async function openDeepLinkCourseFast(){
-  try {
-    const filter = encodeURIComponent(`fields/Title eq '${_pendingCourseNumber.replace(/'/g, "''")}'`);
-    const token = await getToken();
-    // SharePoint may treat Title as non-indexed; this Prefer header lets the
-    // filter run anyway. If it still fails, we fall back to the full load below.
-    const res = await fetch(
-      `https://graph.microsoft.com/v1.0/sites/${CONFIG.siteHostname},${CONFIG.siteId}/lists/${CONFIG.coursesListId}/items?expand=fields&$filter=${filter}`,
-      { headers:{ Authorization:`Bearer ${token}`, Prefer:'HonorNonIndexedQueriesWarningMayFailRandomly' } }
-    );
-    if (res.ok){
-      const data = await res.json();
-      const hit = (data.value || [])[0];
-      if (hit){
-        state.courses = [hit];
-        _pendingConsumed = true;
-        const dl = document.getElementById('view-deeplink');
-        if (dl) dl.style.display = 'none';
-        await selectCourse(hit.id);
-        return;
-      }
-    }
-  } catch(e){
-    console.warn('Deep-link fast path failed, falling back to full course load:', e && e.message);
-  }
-  loadCourses(); // fallback: load everything, then maybeOpenPendingCourse() opens it
 }
 
 // ── GRAPH ────────────────────────────────────────
@@ -1327,7 +1287,6 @@ async function loadCourses(){
     );
     state.courses = data.value || [];
     renderCourses(state.courses);
-    maybeOpenPendingCourse();
   } catch(e) {
     // If filter fails, load all courses as fallback
     try {
@@ -1336,7 +1295,6 @@ async function loadCourses(){
       );
       state.courses = data.value || [];
       renderCourses(state.courses);
-      maybeOpenPendingCourse();
     } catch(e2){
       showToast('Failed to load courses: ' + e2.message, 'error');
     }
@@ -1470,9 +1428,10 @@ async function generateReport(courseId, silent=false){
       studentMap[name][date] = cell;
     });
 
-    // Build CSV content
-    const partner = typeof course.fields.Partner === 'object' ? course.fields.Partner.Value : (course.fields.Partner || '');
-    const instructor = typeof course.fields.Instructor === 'object' ? course.fields.Instructor.Value : (course.fields.Instructor || '');
+    // Build CSV content. choiceText() handles multi-select columns — Instructor
+    // became multi-choice, which made a plain .Value read print "undefined".
+    const partner = choiceText(course.fields.Partner);
+    const instructor = choiceText(course.fields.Instructor);
 
     const metaRows = [
       `"Course:","${courseTitle}"`,
@@ -1482,11 +1441,19 @@ async function generateReport(courseId, silent=false){
       `""`,
     ];
 
-    // Per-student total actual hours, appended as a trailing column
+    // Per-student total actual hours, appended as a trailing column.
+    // Client sits between the student name and the first class date.
     const hourTotals = computeStudentHours(courseTitle);
-    const headerRow = ['"Student"', ...dates.map(d => `"${new Date(d + 'T12:00:00').toLocaleDateString('en-US',{month:'numeric',day:'numeric'})}"`), '"Total Hours"'].join(',');
+    const clientByName = buildClientLookup();
+    const headerRow = ['"Student"', '"Client"', ...dates.map(d => `"${new Date(d + 'T12:00:00').toLocaleDateString('en-US',{month:'numeric',day:'numeric'})}"`), '"Total Hours"'].join(',');
     const dataRows = Object.entries(studentMap).sort((a,b) => a[0].localeCompare(b[0])).map(([name, att]) => {
-      const cells = [`"${name}"`, ...dates.map(d => `"${att[d] || '-'}"`), `"${hourTotals[name] != null ? hourTotals[name] : ''}"`];
+      const client = (clientByName[name] || '').replace(/"/g, '""');   // escape quotes for CSV
+      const cells = [
+        `"${name}"`,
+        `"${client}"`,
+        ...dates.map(d => `"${att[d] || '-'}"`),
+        `"${hourTotals[name] != null ? hourTotals[name] : ''}"`
+      ];
       return cells.join(',');
     });
 
@@ -1536,30 +1503,6 @@ async function generateReport(courseId, silent=false){
 }
 
 // ── STUDENTS ─────────────────────────────────────
-// If the Hub deep-linked to a specific course number, open it automatically.
-// Runs after courses load; matches on course number (Title), case-insensitive.
-// Cleared after firing so returning to the course list doesn't re-trigger it.
-let _pendingConsumed = false;
-function maybeOpenPendingCourse(){
-  if (_pendingConsumed || !_pendingCourseNumber) return;
-  const match = (state.courses || []).find(c => {
-    const t = c.fields && c.fields.Title ? String(c.fields.Title).trim().toLowerCase() : '';
-    return t === _pendingCourseNumber.toLowerCase();
-  });
-  _pendingConsumed = true;
-  const dl = document.getElementById('view-deeplink');
-  if (match){
-    if (dl) dl.style.display = 'none';        // attendance view takes over
-    selectCourse(match.id);
-  } else {
-    // Course number didn't match any course — fall back to the normal list
-    // instead of leaving the "Opening…" state up forever.
-    if (dl) dl.style.display = 'none';
-    document.getElementById('view-courses').style.display = 'block';
-    showToast(`Couldn't find course "${_pendingCourseNumber}" — showing all courses.`, 'error');
-  }
-}
-
 async function selectCourse(courseId){
   const course = state.courses.find(c => c.id === courseId);
   if(!course) return;
@@ -1582,7 +1525,7 @@ function renderAttendance(course, students){
   const f = course.fields;
   const partner = typeof f.Partner === 'object' ? f.Partner.Value : (f.Partner || '');
   const courseType = typeof f.CourseType === 'object' ? f.CourseType.Value : (f.CourseType || '');
-  const instructor = typeof f.Instructor === 'object' ? f.Instructor.Value : (f.Instructor || '');
+  const instructor = choiceText(f.Instructor);
   document.getElementById('att-code').textContent = f.Title || '';
   document.getElementById('att-name').textContent = `${courseType}${partner ? ' — ' + partner : ''}`;
   document.getElementById('att-meta').textContent = `Instructor: ${instructor}`;
@@ -1817,9 +1760,7 @@ async function triggerTranscriptGeneration(course, students){
     const courseType = typeof course.fields.CourseType === 'object' 
       ? course.fields.CourseType.Value 
       : (course.fields.CourseType || 'PMP');
-    const instructor = typeof course.fields.Instructor === 'object'
-      ? course.fields.Instructor.Value
-      : (course.fields.Instructor || '');
+    const instructor = choiceText(course.fields.Instructor);
     const startDate = course.fields.StartDate 
       ? new Date(course.fields.StartDate).toLocaleDateString('en-US') 
       : '';
@@ -1831,23 +1772,20 @@ async function triggerTranscriptGeneration(course, students){
     // so the transcript prints real earned hours, not the flat scheduled total.
     // Students with no attendance records simply omit the suffix (transcript
     // then falls back to the flat course hours on the Python side).
-    const hourTotals = computeStudentHours(courseTitle, true);
+    const hourTotals = computeStudentHours(courseTitle);
     const activeTokens = students.map(s => {
       const nm = s.fields.Title || '';
       const h = hourTotals[nm];
       return (h != null) ? `${nm}::${h}` : nm;
     });
 
-    // Withdrawn students keep the hours they actually earned. The trailing "::W"
-    // tells the generator to skip the certificate and audit form, but the hours
-    // figure is real — someone who attended two days before withdrawing gets a
-    // transcript for those two days. A withdrawn student who never attended
-    // sums to 0, and the generator issues them nothing at all.
+    // Withdrawn students still get a TRANSCRIPT showing zero hours, but no
+    // certificate and no audit form. The trailing "::W" marks them so the
+    // generator knows to skip those two documents. Withdrawal voids all hours,
+    // hence a hard 0 regardless of what they attended before withdrawing.
     const withdrawnTokens = (state.withdrawnStudents || []).map(s => {
       const nm = s.fields.Title || '';
-      if(!nm) return '';
-      const h = hourTotals[nm];
-      return `${nm}::${h != null ? h : 0}::W`;
+      return nm ? `${nm}::0::W` : '';
     }).filter(Boolean);
 
     const studentNames = [...activeTokens, ...withdrawnTokens].join(',');
