@@ -597,13 +597,16 @@ function recordHours(f, courseName){
   return perDayHours(courseName);
 }
 
-// Sum each non-withdrawn student's actual hours across all their saved days.
+// Sum each student's actual hours across all their saved days.
 // Returns { studentName: totalHours }.
-function computeStudentHours(courseName){
+// History views and the CSV report leave withdrawn students out (the default).
+// Document generation passes true: a student who attended two days and then
+// withdrew earned those hours and gets a transcript showing them.
+function computeStudentHours(courseName, includeWithdrawn = false){
   const totals = {};
   state.attendanceRecords.forEach(r => {
     const f = r.fields;
-    if(isWithdrawnRecord(f)) return;
+    if(!includeWithdrawn && isWithdrawnRecord(f)) return;
     const name = f.Title || '';
     if(!name) return;
     totals[name] = (totals[name] || 0) + recordHours(f, courseName);
@@ -619,7 +622,7 @@ function computeStudentHours(courseName){
 // number and stamps it on the transcript. Matches attendance-record Titles to
 // enrolled student items; failures per student are logged, never fatal.
 async function writeTotalHoursToStudents(course){
-  const totals = computeStudentHours(course.fields.Title);
+  const totals = computeStudentHours(course.fields.Title, true);
   let written = 0;
   for(const student of state.students){
     const name = student.fields.Title || '';
@@ -636,16 +639,17 @@ async function writeTotalHoursToStudents(course){
       console.warn(`Total Hours write failed for ${name}:`, e.message);
     }
   }
-  // Withdrawal voids all hours — stamp a hard 0 so every downstream consumer
-  // (flow payload, transcript) reports zero for withdrawn students.
+  // Withdrawn students keep the hours they attended. With none, this is 0 and the
+  // generator issues no documents for them.
   for(const student of (state.withdrawnStudents || [])){
     const name = student.fields.Title || '';
+    const hrs = totals[name] != null ? totals[name] : 0;
     try {
       await graphPatch(
         `/sites/${CONFIG.siteHostname},${CONFIG.siteId}/lists/${CONFIG.studentsListId}/items/${student.id}/fields`,
-        { TotalHours: 0 }
+        { TotalHours: hrs }
       );
-      student.fields.TotalHours = 0;
+      student.fields.TotalHours = hrs;
       written++;
     } catch(e){
       console.warn(`Total Hours (withdrawn) write failed for ${name}:`, e.message);
@@ -1785,20 +1789,19 @@ async function triggerTranscriptGeneration(course, students){
     // so the transcript prints real earned hours, not the flat scheduled total.
     // Students with no attendance records simply omit the suffix (transcript
     // then falls back to the flat course hours on the Python side).
-    const hourTotals = computeStudentHours(courseTitle);
+    const hourTotals = computeStudentHours(courseTitle, true);
     const activeTokens = students.map(s => {
       const nm = s.fields.Title || '';
       const h = hourTotals[nm];
       return (h != null) ? `${nm}::${h}` : nm;
     });
 
-    // Withdrawn students still get a TRANSCRIPT showing zero hours, but no
-    // certificate and no audit form. The trailing "::W" marks them so the
-    // generator knows to skip those two documents. Withdrawal voids all hours,
-    // hence a hard 0 regardless of what they attended before withdrawing.
+    // Withdrawn students get a TRANSCRIPT showing the hours they attended, but no
+    // certificate and no audit form. The trailing "::W" tells the generator to skip
+    // those two. No attendance at all means 0, and no documents.
     const withdrawnTokens = (state.withdrawnStudents || []).map(s => {
       const nm = s.fields.Title || '';
-      return nm ? `${nm}::0::W` : '';
+      return nm ? `${nm}::${hourTotals[nm] != null ? hourTotals[nm] : 0}::W` : '';
     }).filter(Boolean);
 
     const studentNames = [...activeTokens, ...withdrawnTokens].join(',');
