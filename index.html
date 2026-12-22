@@ -521,12 +521,25 @@ function buildClientLookup(){
   return map;
 }
 
-// Full scheduled hours for one class DAY, from the course-name prefix.
-// E-prefix = evening (3h/day); D-prefix (or anything else) = day (8h/day).
+// True when a class is Introduction to Project Management. The Course Type on the
+// Courses list is 'IPM' (or contains 'Intro'). Looked up by class code, so it also
+// works for reports that run with no class open.
+function isIntroCourse(courseName){
+  const code = String(courseName || '').trim().toUpperCase();
+  if(!code) return false;
+  const course = [state.selectedCourse, ...(state.courses || [])].find(c =>
+    c && c.fields && String(c.fields.Title || '').trim().toUpperCase() === code);
+  return !!course && /\bipm\b|intro/i.test(choiceText(course.fields.CourseType));
+}
+
+// Full contact hours for one class DAY.
+// Introduction to PM = 7h (an 8-hour day less an hour for lunch), whatever the prefix.
+// Otherwise E-prefix = evening (3h/day); D-prefix (or anything else) = day (8h/day).
 function perDayHours(courseName){
+  if(isIntroCourse(courseName)) return 7;
   return String(courseName || '').trim().toUpperCase().startsWith('E') ? 3 : 8;
 }
-// Half-day value = half the per-day (E: 1.5, D: 4).
+// Half-day value = half the per-day (E: 1.5, D: 4, Intro to PM: 3.5).
 function halfDayHours(courseName){
   return perDayHours(courseName) / 2;
 }
@@ -570,7 +583,7 @@ function parseNotes(raw){
 
 // Actual hours EARNED for one saved attendance record.
 //   Absent            → 0
-//   Present, no flags → full per-day (3 or 8)
+//   Present, no flags → full per-day (3, 8, or 7 for Intro to PM)
 //   Partial (Half/Late/LE) with an Hours:N token → that number
 //   Partial but no Hours token (legacy) → fall back to full per-day
 function recordHours(f, courseName){
@@ -1578,7 +1591,7 @@ function toggleCb(studentId, field){
     a.halfDay = !a.halfDay;
     if(a.halfDay){
       a.present = true; a.absent = false;
-      a.hours = halfDayHours(courseName);   // pre-fill 4 (D) / 1.5 (E)
+      a.hours = halfDayHours(courseName);   // pre-fill 4 (D) / 1.5 (E) / 3.5 (Intro to PM)
     } else {
       a.hours = null;
     }
