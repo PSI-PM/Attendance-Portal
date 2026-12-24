@@ -4,6 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>PSI PM Attendance Portal</title>
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
 <meta name="theme-color" content="#1a8ab5">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -121,11 +123,25 @@ input,textarea,select{font-family:inherit;}
 .page-sub{font-size:13px;color:var(--gray-500);margin-bottom:24px;}
 .date-badge{display:inline-block;padding:5px 14px;border-radius:20px;background:rgba(0,140,255,0.1);border:0.5px solid rgba(0,140,255,0.3);font-size:12px;color:var(--blue);font-weight:600;margin-bottom:24px;}
 .courses-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px;}
+.course-sections{display:flex;flex-direction:column;gap:14px;width:min(1052px,calc(100vw - 64px));}
+.course-section{border:0.5px solid var(--card-border);border-radius:var(--radius);background:rgba(0,40,120,0.1);}
+.course-section > summary{display:flex;align-items:center;gap:12px;padding:16px 20px;cursor:pointer;list-style:none;border-radius:var(--radius);transition:background .15s;}
+.course-section > summary::-webkit-details-marker{display:none;}
+.course-section > summary:hover{background:rgba(0,80,200,0.1);}
+.course-section > summary:focus-visible{outline:2px solid var(--blue);outline-offset:2px;}
+.section-title{font-family:"Playfair Display",serif;font-size:19px;font-weight:600;color:var(--gray-900);}
+.section-count{min-width:28px;text-align:center;padding:3px 9px;border-radius:20px;font-size:14px;font-weight:600;}
+.section-note{font-size:14px;color:var(--gray-400);}
+.section-chevron{margin-left:auto;color:var(--gray-400);font-size:22px;line-height:1;transition:transform .2s;}
+.course-section[open] > summary .section-chevron{transform:rotate(90deg);}
+.section-body{padding:4px 20px 20px;}
+.section-empty{font-size:16px;color:var(--gray-400);}
+.status-completed{background:var(--green-light);color:var(--green);}
 .course-card{
   background:var(--card-bg);border:0.5px solid var(--card-border);
   border-radius:var(--radius);padding:20px 22px;cursor:pointer;
   transition:all 0.2s;box-shadow:0 0 16px rgba(0,80,255,0.08);
-  display:flex;align-items:center;justify-content:space-between;
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
 }
 .course-card:hover{border-color:rgba(0,180,255,0.5);background:rgba(0,80,200,0.12);box-shadow:0 0 28px rgba(0,140,255,0.2);transform:translateY(-1px);}
 .course-code{font-size:10.5px;color:var(--blue);letter-spacing:0.1em;text-transform:uppercase;font-weight:600;margin-bottom:5px;}
@@ -291,6 +307,9 @@ input,textarea,select{font-family:inherit;}
   .action-row{flex-direction:column;}
   .btn-cancel,.btn-submit{width:100%;text-align:center;}
   .courses-grid{grid-template-columns:1fr;}
+  .course-sections{width:100%;}
+  .course-section > summary{padding:14px 16px;}
+  .section-body{padding:2px 12px 14px;}
 }
 </style>
 </head>
@@ -348,7 +367,7 @@ input,textarea,select{font-family:inherit;}
       <h1 class="page-title">Your Courses</h1>
       <p class="page-sub">Select a course to mark today's attendance.</p>
       <div class="date-badge" id="today-badge"></div>
-      <div class="courses-grid" id="courses-grid">
+      <div class="course-sections" id="course-sections">
         <div class="empty-state"><div class="empty-icon">📋</div><div class="empty-title">Loading courses…</div></div>
       </div>
     </div>
@@ -1319,75 +1338,72 @@ async function loadCourses(){
   showLoading(false);
 }
 
+// How far ahead the Upcoming section looks.
+const UPCOMING_DAYS = 90;
+
+// Which sections are open. Kept here so that coming back from a class
+// leaves each section the way the instructor left it.
+const sectionOpen = { inprogress:true, upcoming:true, completed:false };
+
+// True when an Upcoming class belongs in the list: it starts within the next
+// UPCOMING_DAYS days. A class with no start date, or whose start date has passed
+// while its status still says Upcoming, stays visible so it is never lost.
+function startsWithinWindow(course){
+  const start = new Date(course.fields.StartDate || NaN);
+  if(isNaN(start)) return true;
+  const now = new Date();
+  const dayAfterWindow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + UPCOMING_DAYS + 1);
+  return start < dayAfterWindow;
+}
+
+function renderCourseCard(c, key, label){
+  const f = c.fields;
+  const partner = choiceText(f.Partner);
+  const start = f.StartDate ? formatDateShort(new Date(f.StartDate)) : '';
+  const end = f.EndDate ? formatDateShort(new Date(f.EndDate)) : '';
+  const done = key === 'completed';
+  return `
+      <div class="course-card"${done ? ' style="opacity:0.85;"' : ''} onclick="${done ? 'openHistoryForCourse' : 'selectCourse'}('${c.id}')">
+        <div>
+          <div class="course-code">${f.Title || ''}</div>
+          <div class="course-name">${choiceText(f.CourseType)}${partner ? ' — ' + partner : ''}</div>
+          <div class="course-meta">${start}${end ? ' → ' + end : ''}</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:${done ? 8 : 10}px;">
+          <span class="course-status status-${key}">${label}</span>
+          ${done
+            ? `<button onclick="event.stopPropagation();generateReport('${c.id}')" style="padding:6px 14px;border-radius:6px;border:0.5px solid rgba(0,200,168,0.4);background:rgba(0,200,168,0.1);color:var(--green);font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;">&#8595; Report</button>`
+            : '<span class="course-arrow">›</span>'}
+        </div>
+      </div>`;
+}
+
 function renderCourses(courses){
-  const grid = document.getElementById('courses-grid');
+  const byStatus = status => courses.filter(c => choiceText(c.fields.Status) === status);
 
-  const active = courses.filter(c => {
-    const v = typeof c.fields.Status === 'object' ? c.fields.Status.Value : c.fields.Status;
-    return v === 'Upcoming' || v === 'In Progress';
-  });
+  const sections = [
+    { key:'inprogress', label:'In Progress', list:byStatus('In Progress'),
+      empty:'No classes are in progress.' },
+    { key:'upcoming', label:'Upcoming', list:byStatus('Upcoming').filter(startsWithinWindow),
+      note:`Next ${UPCOMING_DAYS} days`, empty:`No classes start in the next ${UPCOMING_DAYS} days.` },
+    { key:'completed', label:'Completed', list:byStatus('Completed'),
+      empty:'No completed classes yet.' },
+  ];
 
-  const completed = courses.filter(c => {
-    const v = typeof c.fields.Status === 'object' ? c.fields.Status.Value : c.fields.Status;
-    return v === 'Completed';
-  });
-
-  if(!active.length && !completed.length){
-    grid.innerHTML=`<div class="empty-state"><div class="empty-icon">📋</div><div class="empty-title">No courses found</div><div class="empty-sub">No courses are currently assigned.</div></div>`;
-    return;
-  }
-
-  let html = '';
-
-  if(active.length){
-    html += `<div style="grid-column:1/-1;font-size:11px;font-weight:600;color:var(--gray-500);letter-spacing:0.08em;text-transform:uppercase;margin-bottom:4px;">Active Courses</div>`;
-    html += active.map(c => {
-      const f = c.fields;
-      const status = typeof f.Status === 'object' ? f.Status.Value : (f.Status || '');
-      const partner = typeof f.Partner === 'object' ? f.Partner.Value : (f.Partner || '');
-      const courseType = typeof f.CourseType === 'object' ? f.CourseType.Value : (f.CourseType || '');
-      const statusClass = status === 'In Progress' ? 'status-inprogress' : 'status-upcoming';
-      const start = f.StartDate ? formatDateShort(new Date(f.StartDate)) : '';
-      const end = f.EndDate ? formatDateShort(new Date(f.EndDate)) : '';
-      return `
-      <div class="course-card" onclick="selectCourse('${c.id}')">
-        <div>
-          <div class="course-code">${f.Title || ''}</div>
-          <div class="course-name">${courseType}${partner ? ' — ' + partner : ''}</div>
-          <div class="course-meta">${start}${end ? ' → ' + end : ''}</div>
-        </div>
-        <div style="display:flex;align-items:center;gap:10px;">
-          <span class="course-status ${statusClass}">${status}</span>
-          <span class="course-arrow">›</span>
-        </div>
-      </div>`;
-    }).join('');
-  }
-
-  if(completed.length){
-    html += `<div style="grid-column:1/-1;font-size:11px;font-weight:600;color:var(--gray-500);letter-spacing:0.08em;text-transform:uppercase;margin-top:20px;margin-bottom:4px;">Completed Courses</div>`;
-    html += completed.map(c => {
-      const f = c.fields;
-      const partner = typeof f.Partner === 'object' ? f.Partner.Value : (f.Partner || '');
-      const courseType = typeof f.CourseType === 'object' ? f.CourseType.Value : (f.CourseType || '');
-      const start = f.StartDate ? formatDateShort(new Date(f.StartDate)) : '';
-      const end = f.EndDate ? formatDateShort(new Date(f.EndDate)) : '';
-      return `
-      <div class="course-card" style="opacity:0.85;cursor:pointer;" onclick="openHistoryForCourse('${c.id}')">
-        <div>
-          <div class="course-code">${f.Title || ''}</div>
-          <div class="course-name">${courseType}${partner ? ' — ' + partner : ''}</div>
-          <div class="course-meta">${start}${end ? ' → ' + end : ''}</div>
-        </div>
-        <div style="display:flex;align-items:center;gap:8px;">
-          <span class="course-status" style="background:var(--green-light);color:var(--green);">Completed</span>
-          <button onclick="event.stopPropagation();generateReport('${c.id}')" style="padding:6px 14px;border-radius:6px;border:0.5px solid rgba(0,200,168,0.4);background:rgba(0,200,168,0.1);color:var(--green);font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;">&#8595; Report</button>
-        </div>
-      </div>`;
-    }).join('');
-  }
-
-  grid.innerHTML = html;
+  document.getElementById('course-sections').innerHTML = sections.map(s => `
+    <details class="course-section"${sectionOpen[s.key] ? ' open' : ''} ontoggle="sectionOpen['${s.key}']=this.open">
+      <summary>
+        <span class="section-title">${s.label}</span>
+        <span class="section-count status-${s.key}">${s.list.length}</span>
+        ${s.note ? `<span class="section-note">${s.note}</span>` : ''}
+        <span class="section-chevron" aria-hidden="true">›</span>
+      </summary>
+      <div class="section-body">
+        ${s.list.length
+          ? `<div class="courses-grid">${s.list.map(c => renderCourseCard(c, s.key, s.label)).join('')}</div>`
+          : `<div class="section-empty">${s.empty}</div>`}
+      </div>
+    </details>`).join('');
 }
 
 // ── GENERATE ATTENDANCE REPORT ────────────────────
